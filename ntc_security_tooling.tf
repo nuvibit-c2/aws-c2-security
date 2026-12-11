@@ -199,7 +199,7 @@ import {
 # 6. Central Configuration Policies: Organization-wide security standards
 # =====================================================================================================================
 module "ntc_security_tooling" {
-  source = "github.com/nuvibit-terraform-collection/terraform-aws-ntc-security-tooling?ref=2.1.2"
+  source = "github.com/nuvibit-terraform-collection/terraform-aws-ntc-security-tooling?ref=2.2.0"
 
   # -------------------------------------------------------------------------------------------------------------------
   # HOME REGION CONFIGURATION
@@ -383,6 +383,75 @@ module "ntc_security_tooling" {
       informational = 14
     }
   }
+
+  # -------------------------------------------------------------------------------------------------------------------
+  # STATE MACHINE TYPE - STANDARD VS EXPRESS
+  # -------------------------------------------------------------------------------------------------------------------
+  # Every finding event (including NOTIFIED re-imports that usually need no action) starts one execution
+  #
+  # STANDARD (default):
+  #   • Billed per state transition (8 to 9 transitions per execution, roughly $200 per million executions)
+  #   • Started directly by EventBridge, execution history kept for 90 days in the Step Functions console
+  #   • Main cost driver of the module in organizations with many findings
+  #
+  # EXPRESS (opt-in):
+  #   • Billed per request and duration, one to two orders of magnitude cheaper for these short executions
+  #   • EventBridge invokes a starter lambda which starts each execution synchronously (at-most-once, no duplicate
+  #     notifications). Starts that fail before the execution runs (e.g. throttling) are retried by lambda
+  #   • Executions are limited to 5 minutes, rate limit retries of the update step are capped accordingly
+  #   • Execution history is read from the state machine logs in CloudWatch: with log level "ALL" the console view is
+  #     close to Standard, with "ERROR" only failed executions are visible. Input and output of states additionally
+  #     require 'log_include_execution_data'
+  #   • The starter lambda waits for each execution and occupies lambda concurrency while it runs
+  #
+  # Switching between Standard and Express replaces the state machine (same name and ARN)
+  # -------------------------------------------------------------------------------------------------------------------
+  securityhub_findings_state_machine_express_mode = true
+  # (optional) increase log level and include execution data for troubleshooting (execution data contains finding details)
+  # log level "ALL" logs every execution, which increases CloudWatch Logs ingestion costs
+  securityhub_findings_state_machine_log_level                  = "ERROR" # "ALL", "ERROR", "FATAL", "OFF"
+  securityhub_findings_state_machine_log_include_execution_data = false
+  # (optional) limit the concurrency of individual lambdas
+  #   • step function lambdas: e.g. the update lambda to reduce SecurityHub API rate limiting during bursts of findings,
+  #     throttled invocations are retried by the state machine
+  #   • express starter (express mode only): limits bursts of findings so they cannot exhaust the account lambda
+  #     concurrency, throttled events are retried by lambda for up to 6 hours
+  # all keys are optional, omitted lambdas use unreserved concurrency (-1 = unreserved, 0 is not allowed)
+  # securityhub_findings_lambda_reserved_concurrency = {
+  #   securityhub_findings_express_starter = 20
+  #   securityhub_findings_enrichment      = 20
+  #   securityhub_findings_processing      = 20
+  #   securityhub_findings_prettify        = 20
+  #   securityhub_findings_notify          = 20
+  #   securityhub_findings_reminder        = 20
+  #   securityhub_findings_update          = 10
+  # }
+
+  # -------------------------------------------------------------------------------------------------------------------
+  # DEAD-LETTER QUEUE - FINDINGS WHICH COULD NOT BE PROCESSED
+  # -------------------------------------------------------------------------------------------------------------------
+  # Findings which could not be processed are kept in a kms encrypted SQS queue for analysis or replay
+  #
+  # CAPTURED:
+  #   • Both modes: events the findings event rule could not deliver after all retries
+  #   • Standard: failed, timed out or aborted executions (via a Step Functions status change event rule)
+  #   • Express: executions which did not succeed or whose result is unknown (sent by the starter lambda) and events
+  #     whose execution could not be started after all lambda retries (on-failure destination of the starter lambda)
+  #
+  # MESSAGE FORMATS (express mode):
+  #   • Starter lambda: { source, status, executionArn, error, cause, event }
+  #   • Lambda on-failure destination: { requestContext, requestPayload, responseContext, responsePayload }
+  #
+  # Messages contain finding details. Monitor the queue (e.g. CloudWatch alarm on ApproximateNumberOfMessagesVisible)
+  # -------------------------------------------------------------------------------------------------------------------
+  # (optional) all values below are the defaults
+  # securityhub_findings_dead_letter_settings = {
+  #   dead_letter_queue_name                 = "ntc-securityhub-findings-dlq"
+  #   dead_letter_queue_retention_in_seconds = 1209600 # 14 days (maximum)
+  #   event_maximum_age_in_seconds           = 86400   # retry undeliverable events for up to 24 hours
+  #   event_maximum_retry_attempts           = 185
+  #   failed_executions_event_rule_name      = "ntc-securityhub-findings-failed-executions" # standard mode only
+  # }
 
   # -------------------------------------------------------------------------------------------------------------------
   # PROCESSING SETTINGS - CUSTOM AUTOMATION RULES
